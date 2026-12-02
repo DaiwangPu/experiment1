@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<sumoConfiguration xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+               xsi:noNamespaceSchemaLocation="http://sumo.dlr.de/xsd/sumoConfiguration.xsd">
+    <input>
+        <net-file value="shiyan1.net.xml"/>
+        <route-files value="shiyan1.rou.xml"/>
+        <additional-files value="shiyan1.add.xml,shiyan1.measurements.add.xml"/>
+    </input>
+    <time>
+        <!-- Simulate the 600-second warm-up before collecting data. -->
+        <begin value="0"/>
+        <end value="4200"/>
+        <!-- Use a subsecond step for the CACC and ACC models. -->
+        <step-length value="0.1"/>
+    </time>
+    <output>
+        <fcd-output value="../sumo_outputs/shiyan1.fcd.xml"/>
+    </output>
+    <fcd_device>
+        <device.fcd.begin value="600"/>
+        <device.fcd.period value="1"/>
+    </fcd_device>
+    <random_number>
+        <seed value="42"/>
+    </random_number>
+</sumoConfiguration>
