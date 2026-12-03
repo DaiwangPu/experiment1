@@ -1,6 +1,6 @@
 import os
 import sys
-from bisect import bisect_left, bisect_right
+from collections import Counter
 from pathlib import Path
 
 if "SUMO_HOME" in os.environ:
@@ -10,76 +10,188 @@ import traci
 from sumolib import checkBinary
 from traci.constants import LCA_LEFT, LCA_RIGHT
 
+from signal_policy import (
+    BUS_STOP_APPROACH_ALLOWANCE_SECONDS,
+    ApproachVehicle,
+    SignalPlan,
+    can_borrow,
+    find_conflicts,
+    travel_time,
+)
+
 CONFIG_PATH = Path(__file__).resolve().parent / "sumo_files" / "shiyan1.sumocfg"
+JUNCTION = "J2"
 CONTROLLED_LANE = "E0_1"
 BUS_LANE = "E0_0"
+SIGNAL_APPROACH_LANE = "E1_0"
+SIGNAL_EXIT_LANE = "E2_0"
 CAV_CLASS = "custom1"
 TRACI_LANE_CHANGE_MODE = 512
-MIN_BUS_GAP_METERS = 200.0
-BUS_CLEARANCE_DISTANCE_METERS = 200.0
-# TraCI lane-change safety bits 8 and 9: require safe gaps without adapting speed.
+# Keep native lane-change options and require safe gaps without adapting speed.
 TRACI_NO_SPEED_ADAPTATION = 0b11 << 8
 
 
-def can_borrow_bus_lane(cav_position, bus_positions):
-    """Use front positions along E0 and the closest bus at or behind the CAV."""
-    following_index = bisect_right(bus_positions, cav_position) - 1
-    return (
-        following_index < 0
-        or cav_position - bus_positions[following_index] > MIN_BUS_GAP_METERS
+def read_signal_plan():
+    links = traci.trafficlight.getControlledLinks(JUNCTION)
+    link_index = next(
+        index
+        for index, connections in enumerate(links)
+        if any(
+            source == SIGNAL_APPROACH_LANE and target == SIGNAL_EXIT_LANE
+            for source, target, _ in connections
+        )
     )
+    program = traci.trafficlight.getProgram(JUNCTION)
+    logic = next(
+        logic
+        for logic in traci.trafficlight.getAllProgramLogics(JUNCTION)
+        if logic.programID == program
+    )
+    if logic.type != 0:
+        raise ValueError(f"{JUNCTION} requires fixed signal timing for this prediction.")
+
+    greens = []
+    period = 0.0
+    for phase in logic.phases:
+        end = period + phase.duration
+        if phase.state[link_index] in "Gg":
+            if greens and greens[-1][1] == period:
+                greens[-1] = (greens[-1][0], end)
+            else:
+                greens.append((period, end))
+        period = end
+    if not greens:
+        raise ValueError(f"{JUNCTION} has no green phase for {SIGNAL_APPROACH_LANE}.")
+
+    phase_index = traci.trafficlight.getPhase(JUNCTION)
+    phase_end_offset = sum(phase.duration for phase in logic.phases[:phase_index + 1])
+    cycle_start = traci.trafficlight.getNextSwitch(JUNCTION) - phase_end_offset
+    return SignalPlan(cycle_start, period, tuple(greens))
 
 
-def needs_bus_lane_clearance(cav_position, bus_positions):
-    """Check for a bus strictly behind the CAV and within the clearance distance."""
-    following_index = bisect_left(bus_positions, cav_position) - 1
-    return (
-        following_index >= 0
-        and cav_position - bus_positions[following_index]
-        <= BUS_CLEARANCE_DISTANCE_METERS
+def reference_bus_arrival(vehicle_id, now, speed_limit):
+    """Estimate and fix the bus's unimpeded stop-line arrival at insertion."""
+    distance = next(
+        distance for junction, _, distance, _ in traci.vehicle.getNextTLS(vehicle_id)
+        if junction == JUNCTION
+    )
+    speed = traci.vehicle.getSpeed(vehicle_id)
+    accel = traci.vehicle.getAccel(vehicle_id)
+    decel = traci.vehicle.getDecel(vehicle_id)
+
+    for stop in traci.vehicle.getStops(vehicle_id):
+        if stop.lane == BUS_LANE:
+            to_stop = max(0.0, stop.endPos - traci.vehicle.getLanePosition(vehicle_id))
+            return (
+                now + travel_time(to_stop, speed, speed_limit, accel, decel)
+                + BUS_STOP_APPROACH_ALLOWANCE_SECONDS + max(0.0, stop.duration)
+                + travel_time(max(0.0, distance - to_stop), 0.0, speed_limit, accel)
+            )
+    return now + travel_time(distance, speed, speed_limit, accel)
+
+
+def cav_approach(vehicle_id, lane, now, lane_ends, speed_limits, acceleration):
+    distance = max(0.0, lane_ends[lane] - traci.vehicle.getLanePosition(vehicle_id))
+    return ApproachVehicle(
+        vehicle_id,
+        distance,
+        now + travel_time(
+            distance, traci.vehicle.getSpeed(vehicle_id), speed_limits[vehicle_id], acceleration
+        ),
+        can_clear=lane == BUS_LANE,
     )
 
 
 def run_simulation():
-    cav_ids = set()
-    bus_ids = set()
+    cav_speeds = {}
+    bus_arrivals = {}
     saved_modes = {}
+    pending_clearances = set()
+    results = Counter()
+    signal = read_signal_plan()
     end_time = traci.simulation.getEndTime()
+    approach_length = traci.lane.getLength(SIGNAL_APPROACH_LANE)
+    lane_ends = {
+        BUS_LANE: traci.lane.getLength(BUS_LANE) + approach_length,
+        CONTROLLED_LANE: traci.lane.getLength(CONTROLLED_LANE) + approach_length,
+        SIGNAL_APPROACH_LANE: approach_length,
+    }
+    cav_accel = traci.vehicletype.getAccel("CAV")
 
     while traci.simulation.getTime() < end_time:
         traci.simulationStep()
+        now = traci.simulation.getTime()
 
-        arrived_ids = traci.simulation.getArrivedIDList()
-        cav_ids.difference_update(arrived_ids)
-        bus_ids.difference_update(arrived_ids)
+        for vehicle_id in traci.simulation.getArrivedIDList():
+            cav_speeds.pop(vehicle_id, None)
+            bus_arrivals.pop(vehicle_id, None)
         for vehicle_id in traci.simulation.getDepartedIDList():
             vehicle_class = traci.vehicle.getVehicleClass(vehicle_id)
             if vehicle_class == CAV_CLASS:
-                cav_ids.add(vehicle_id)
+                cav_speeds[vehicle_id] = traci.vehicle.getAllowedSpeed(vehicle_id)
             elif vehicle_class == "bus":
-                bus_ids.add(vehicle_id)
+                speed_limit = traci.vehicle.getAllowedSpeed(vehicle_id)
+                bus_arrivals[vehicle_id] = (
+                    reference_bus_arrival(vehicle_id, now, speed_limit), speed_limit
+                )
+
+        social_lane_ids = traci.lane.getLastStepVehicleIDs(CONTROLLED_LANE)
+        bus_lane_ids = traci.lane.getLastStepVehicleIDs(BUS_LANE)
+        downstream_ids = traci.lane.getLastStepVehicleIDs(SIGNAL_APPROACH_LANE)
+        for vehicle_id in pending_clearances:
+            if vehicle_id in social_lane_ids:
+                results["clearance_succeeded"] += 1
+            elif vehicle_id in bus_lane_ids:
+                results["clearance_still_in_bus_lane"] += 1
+            else:
+                results["clearance_left_control_area"] += 1
+        pending_clearances.clear()
+
+        if now >= end_time:
+            break
+
+        bus_lane_traffic = [(vehicle_id, BUS_LANE) for vehicle_id in bus_lane_ids]
+        bus_lane_traffic.extend(
+            (vehicle_id, SIGNAL_APPROACH_LANE) for vehicle_id in downstream_ids
+        )
+        approach = []
+        for vehicle_id, lane in bus_lane_traffic:
+            if vehicle_id in bus_arrivals:
+                reference, speed_limit = bus_arrivals[vehicle_id]
+                distance = max(0.0, lane_ends[lane] - traci.vehicle.getLanePosition(vehicle_id))
+                remaining_stop = sum(
+                    max(0.0, stop.duration)
+                    for stop in traci.vehicle.getStops(vehicle_id, 1)
+                    if stop.lane == BUS_LANE
+                ) if lane == BUS_LANE else 0.0
+                # A bus can itself be in the way of a later bus. Estimate its
+                # current availability for FIFO without moving its own deadline.
+                ready = max(reference, now + distance / speed_limit + remaining_stop)
+                approach.append(ApproachVehicle(vehicle_id, distance, ready, reference))
+        if approach:
+            approach.extend(
+                cav_approach(vehicle_id, lane, now, lane_ends, cav_speeds, cav_accel)
+                for vehicle_id, lane in bus_lane_traffic
+                if vehicle_id in cav_speeds
+            )
 
         managed_lanes = {
             vehicle_id: CONTROLLED_LANE
-            for vehicle_id in traci.lane.getLastStepVehicleIDs(CONTROLLED_LANE)
-            if vehicle_id in cav_ids
+            for vehicle_id in social_lane_ids
+            if vehicle_id in cav_speeds
         }
-        bus_lane_vehicles = traci.lane.getLastStepVehicleIDs(BUS_LANE)
-        bus_positions = sorted(
-            traci.vehicle.getLanePosition(vehicle_id)
-            for vehicle_id in bus_lane_vehicles
-            if vehicle_id in bus_ids
-        )
-        if bus_positions:
-            for vehicle_id in bus_lane_vehicles:
-                if vehicle_id in cav_ids and needs_bus_lane_clearance(
-                    traci.vehicle.getLanePosition(vehicle_id), bus_positions
-                ):
-                    managed_lanes[vehicle_id] = BUS_LANE
+        # The projected removals are for clearance planning only. Admissions
+        # below still use the actual lane contents until a vehicle leaves.
+        clearance_plan = find_conflicts(signal, approach, plan_clearance=True)
+        for vehicle_id in clearance_plan:
+            if vehicle_id in bus_lane_ids:
+                managed_lanes[vehicle_id] = BUS_LANE
+            else:
+                results["conflicts_beyond_clearance_area_steps"] += 1
 
         for vehicle_id in saved_modes.keys() - managed_lanes.keys():
             original_mode, _ = saved_modes.pop(vehicle_id)
-            if vehicle_id in cav_ids:
+            if vehicle_id in cav_speeds:
                 traci.vehicle.setLaneChangeMode(vehicle_id, original_mode)
 
         for vehicle_id, lane in managed_lanes.items():
@@ -96,8 +208,8 @@ def run_simulation():
                 saved_modes[vehicle_id] = (original_mode, lane)
 
             if lane == BUS_LANE:
-                # Re-evaluate at the next step if a safe change was unavailable.
                 traci.vehicle.changeLane(vehicle_id, 1, 0)
+                pending_clearances.add(vehicle_id)
                 continue
             if previous_lane != CONTROLLED_LANE:
                 # Read intents only after a step under control on E0_1.
@@ -105,21 +217,29 @@ def run_simulation():
 
             right_intent, _ = traci.vehicle.getLaneChangeState(vehicle_id, -1)
             if right_intent & LCA_RIGHT:
-                cav_position = traci.vehicle.getLanePosition(vehicle_id)
-                if can_borrow_bus_lane(cav_position, bus_positions):
-                    # Duration zero limits this authorization to the next step.
+                candidate = cav_approach(
+                    vehicle_id, CONTROLLED_LANE, now, lane_ends, cav_speeds, cav_accel
+                )
+                if can_borrow(signal, approach, candidate):
                     traci.vehicle.changeLane(vehicle_id, 0, 0)
+                    # Reserve this slot for the remainder of this step.
+                    approach.append(candidate)
+                    results["borrow_approved"] += 1
                     continue
+                results["borrow_denied"] += 1
 
             left_intent, _ = traci.vehicle.getLaneChangeState(vehicle_id, 1)
             if left_intent & LCA_LEFT:
                 traci.vehicle.changeLane(vehicle_id, 2, 0)
 
+    return results
+
 
 def main():
-    traci.start([checkBinary("sumo"), "-c", str(CONFIG_PATH), "--no-step-log", "true"])
+    traci.start([checkBinary("sumo-gui"), "-c", str(CONFIG_PATH), "--no-step-log", "true"])
     try:
-        run_simulation()
+        results = run_simulation()
+        print("Control totals (simulation-step decisions):", dict(results))
     finally:
         traci.close()
 
