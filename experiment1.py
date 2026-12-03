@@ -10,6 +10,7 @@ import traci
 from sumolib import checkBinary
 from traci.constants import LCA_LEFT, LCA_RIGHT
 
+from bus_statistics import BusStatistics
 from signal_policy import (
     BUS_STOP_APPROACH_ALLOWANCE_SECONDS,
     ApproachVehicle,
@@ -33,13 +34,11 @@ TRACI_NO_SPEED_ADAPTATION = 0b11 << 8
 
 def read_signal_plan():
     links = traci.trafficlight.getControlledLinks(JUNCTION)
-    link_index = next(
-        index
+    link_index, internal_lane = next(
+        (index, via)
         for index, connections in enumerate(links)
-        if any(
-            source == SIGNAL_APPROACH_LANE and target == SIGNAL_EXIT_LANE
-            for source, target, _ in connections
-        )
+        for source, target, via in connections
+        if source == SIGNAL_APPROACH_LANE and target == SIGNAL_EXIT_LANE
     )
     program = traci.trafficlight.getProgram(JUNCTION)
     logic = next(
@@ -66,7 +65,7 @@ def read_signal_plan():
     phase_index = traci.trafficlight.getPhase(JUNCTION)
     phase_end_offset = sum(phase.duration for phase in logic.phases[:phase_index + 1])
     cycle_start = traci.trafficlight.getNextSwitch(JUNCTION) - phase_end_offset
-    return SignalPlan(cycle_start, period, tuple(greens))
+    return SignalPlan(cycle_start, period, tuple(greens)), internal_lane
 
 
 def reference_bus_arrival(vehicle_id, now, speed_limit):
@@ -102,13 +101,16 @@ def cav_approach(vehicle_id, lane, now, lane_ends, speed_limits, acceleration):
     )
 
 
-def run_simulation():
+def run_simulation(bus_statistics=None):
+    if bus_statistics is None:
+        bus_statistics = BusStatistics()
     cav_speeds = {}
     bus_arrivals = {}
     saved_modes = {}
-    pending_clearances = set()
+    pending_clearances = {}
+    previous_downstream_ids = set()
     results = Counter()
-    signal = read_signal_plan()
+    signal, internal_lane = read_signal_plan()
     end_time = traci.simulation.getEndTime()
     approach_length = traci.lane.getLength(SIGNAL_APPROACH_LANE)
     lane_ends = {
@@ -131,16 +133,33 @@ def run_simulation():
                 cav_speeds[vehicle_id] = traci.vehicle.getAllowedSpeed(vehicle_id)
             elif vehicle_class == "bus":
                 speed_limit = traci.vehicle.getAllowedSpeed(vehicle_id)
-                bus_arrivals[vehicle_id] = (
-                    reference_bus_arrival(vehicle_id, now, speed_limit), speed_limit
-                )
+                reference = reference_bus_arrival(vehicle_id, now, speed_limit)
+                bus_arrivals[vehicle_id] = reference, speed_limit
+                bus_statistics.add_bus(vehicle_id, now, reference, signal)
 
         social_lane_ids = traci.lane.getLastStepVehicleIDs(CONTROLLED_LANE)
         bus_lane_ids = traci.lane.getLastStepVehicleIDs(BUS_LANE)
         downstream_ids = traci.lane.getLastStepVehicleIDs(SIGNAL_APPROACH_LANE)
-        for vehicle_id in pending_clearances:
+        # A vehicle can cross the short internal link within one step.
+        departed_approach = previous_downstream_ids.difference(downstream_ids)
+        previous_downstream_ids = set(downstream_ids)
+        if departed_approach:
+            crossed = departed_approach.intersection(
+                traci.lane.getLastStepVehicleIDs(internal_lane)
+            )
+            crossed.update(departed_approach.intersection(
+                traci.lane.getLastStepVehicleIDs(SIGNAL_EXIT_LANE)
+            ))
+            for vehicle_id in crossed:
+                if vehicle_id in bus_arrivals:
+                    bus_statistics.record_bus_crossing(vehicle_id, now)
+                elif vehicle_id in cav_speeds:
+                    bus_statistics.record_cav_crossing(vehicle_id, now)
+
+        for vehicle_id, protected_buses in pending_clearances.items():
             if vehicle_id in social_lane_ids:
                 results["clearance_succeeded"] += 1
+                bus_statistics.record_clearance(vehicle_id, protected_buses)
             elif vehicle_id in bus_lane_ids:
                 results["clearance_still_in_bus_lane"] += 1
             else:
@@ -209,7 +228,7 @@ def run_simulation():
 
             if lane == BUS_LANE:
                 traci.vehicle.changeLane(vehicle_id, 1, 0)
-                pending_clearances.add(vehicle_id)
+                pending_clearances[vehicle_id] = clearance_plan[vehicle_id]
                 continue
             if previous_lane != CONTROLLED_LANE:
                 # Read intents only after a step under control on E0_1.
@@ -236,12 +255,18 @@ def run_simulation():
 
 
 def main():
+    output_path = CONFIG_PATH.parent.parent / "sumo_outputs" / "shiyan1.bus_stats.csv"
+    bus_statistics = BusStatistics()
     traci.start([checkBinary("sumo-gui"), "-c", str(CONFIG_PATH), "--no-step-log", "true"])
     try:
-        results = run_simulation()
+        results = run_simulation(bus_statistics)
         print("Control totals (simulation-step decisions):", dict(results))
     finally:
-        traci.close()
+        try:
+            bus_statistics.write_csv(output_path)
+            print(f"Per-bus statistics: {output_path}")
+        finally:
+            traci.close()
 
 
 if __name__ == "__main__":

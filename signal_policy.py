@@ -35,20 +35,33 @@ class SignalPlan:
         start, _ = self.green_at_or_after(time)
         return time >= start
 
+    def green_at_or_before(self, time):
+        cycle = self._cycle_at(time)
+        for start, end in reversed(self.green_intervals):
+            if cycle + start <= time:
+                return cycle + start, cycle + end
+        start, end = self.green_intervals[-1]
+        return cycle - self.cycle_length + start, cycle - self.cycle_length + end
+
     def clearance_deadline(self, bus_arrival):
-        green_start, _ = self.green_at_or_after(bus_arrival)
-        if bus_arrival >= green_start:
+        _, green_end = self.green_at_or_before(bus_arrival)
+        if bus_arrival < green_end:
             return bus_arrival - BUS_FOLLOWING_HEADWAY_SECONDS
 
         # Reserve the beginning of the next green for the bus.
-        cycle = self._cycle_at(bus_arrival)
-        earlier_ends = [
-            cycle + end for _, end in self.green_intervals if cycle + end <= bus_arrival
-        ]
-        previous_green_end = max(
-            earlier_ends, default=cycle - self.cycle_length + self.green_intervals[-1][1]
-        )
-        return previous_green_end - GREEN_END_MARGIN_SECONDS
+        return green_end - GREEN_END_MARGIN_SECONDS
+
+    def theoretical_cav_capacity(self, bus_arrival):
+        """Count saturated queue slots in this bus's corresponding green."""
+        green_start, green_end = self.green_at_or_before(bus_arrival)
+        deadline = self.clearance_deadline(bus_arrival)
+        first_crossing = green_start + QUEUE_STARTUP_SECONDS
+        slots = 0
+        crossing = first_crossing
+        while crossing <= deadline and crossing + GREEN_END_MARGIN_SECONDS < green_end:
+            slots += 1
+            crossing = first_crossing + slots * DISCHARGE_HEADWAY_SECONDS
+        return slots
 
     def crossing_time(self, earliest):
         # Yellow is closed in the prediction. A vehicle held through a closure
